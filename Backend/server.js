@@ -33,6 +33,12 @@ app.use(express.json({ limit: '10mb' }));
 
 const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY || 'missing-key');
 
+// Never leak secrets: Google errors embed the raw API key in the message.
+// Scrub before logging (Render logs) or returning (public API responses).
+function scrub(s) {
+  return String(s || '').replace(/AIza[0-9A-Za-z\-_]{35}/g, '[REDACTED_API_KEY]');
+}
+
 // ---------- Free-tier guards ----------
 const cache = new Map(); // hash -> result (in-memory, saves Gemini calls)
 const ipHits = new Map(); // ip -> timestamps[]
@@ -253,8 +259,8 @@ If blank canvas or totally unreadable: {"expr":"?","result":"?","type":"unknown"
     if (final.result !== '?') appendHistory(final);
     res.json({ ...final, analysis: JSON.stringify([{ expr: final.expr, result: final.result }]), rawResponse: text });
   } catch (error) {
-    console.error('Error analyzing image:', error.message);
-    const msg = error.message || '';
+    console.error('Error analyzing image:', scrub(error.message));
+    const msg = scrub(error.message || '');
     const quota = /429|quota|exceed/i.test(msg);
     const busy = /503|overload|high demand|unavailable|All models busy/i.test(msg);
     res.status(quota ? 429 : busy ? 503 : 500).json({
