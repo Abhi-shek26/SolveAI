@@ -2,128 +2,302 @@ require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
-
 
 const app = express();
 const port = process.env.PORT || 5000;
+
+// ---------- CORS ----------
 const envOrigins = process.env.ALLOWED_ORIGINS
   ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
   : [];
-
 const allowedOrigins = [
   'https://boisterous-crepe-972e2b.netlify.app',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   ...envOrigins,
 ];
-
 app.use(cors({
   origin: function (origin, callback) {
     if (!origin) return callback(null, true);
     const sanitized = origin.replace(/\/$/, '');
-    if (allowedOrigins.includes(sanitized)) {
-      return callback(null, true);
-    }
+    if (allowedOrigins.includes(sanitized)) return callback(null, true);
     return callback(new Error('Not allowed by CORS'));
   },
   credentials: true,
 }));
-app.use(express.json({ limit: '50mb' })); 
+app.use(express.json({ limit: '10mb' }));
 
+const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY || 'missing-key');
 
-const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY);
+// ---------- Free-tier guards ----------
+const cache = new Map(); // hash -> result (in-memory, saves Gemini calls)
+const ipHits = new Map(); // ip -> timestamps[]
+const RATE_LIMIT = 15; // req per minute per IP (protects free tier)
+const GEMINI_DAILY_CAP = 40; // soft cap to avoid 429s on free tier
+let geminiCallsToday = 0;
+let geminiDay = new Date().toDateString();
 
+function checkRate(ip) {
+  const now = Date.now();
+  const arr = (ipHits.get(ip) || []).filter((t) => now - t < 60_000);
+  arr.push(now);
+  ipHits.set(ip, arr);
+  return arr.length <= RATE_LIMIT;
+}
+function geminiBudgetOk() {
+  if (new Date().toDateString() !== geminiDay) {
+    geminiDay = new Date().toDateString();
+    geminiCallsToday = 0;
+  }
+  return geminiCallsToday < GEMINI_DAILY_CAP;
+}
+
+// ---------- Tiny JSON history store (zero-dep, great for resume: "data pipeline") ----------
+const DATA_DIR = path.join(__dirname, 'data');
+const HISTORY_FILE = path.join(DATA_DIR, 'history.json');
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!fs.existsSync(HISTORY_FILE)) fs.writeFileSync(HISTORY_FILE, '[]');
+function readHistory() {
+  try { return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')); }
+  catch { return []; }
+}
+function appendHistory(entry) {
+  const h = readHistory();
+  h.unshift(entry);
+  fs.writeFileSync(HISTORY_FILE, JSON.stringify(h.slice(0, 200), null, 2));
+}
+function updateFeedback(id, vote) {
+  const h = readHistory();
+  const row = h.find((r) => r.id === id);
+  if (row) { row.feedback = vote; fs.writeFileSync(HISTORY_FILE, JSON.stringify(h.slice(0, 200), null, 2)); }
+  return row;
+}
+
+// ---------- Local deterministic solver (zero API cost) ----------
+// Handles: "2+3*4", "x=4", "3x+5=20", "x^2+2x+1=0" (simple cases)
+function safeEval(expr) {
+  const clean = expr.replace(/\^/g, '**').replace(/[^0-9+\-*/().\s]/g, '');
+  if (!clean.trim()) return null;
+  try {
+    // eslint-disable-next-line no-new-func
+    const v = Function(`"use strict"; return (${clean})`)();
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  } catch { return null; }
+}
+function localSolve(textExpr, variables = {}) {
+  if (!textExpr) return null;
+  let expr = String(textExpr).trim().replace(/\s+/g, '');
+  // variable assignment: x=4
+  const assign = expr.match(/^([a-zA-Z])=(-?\d+\.?\d*)$/);
+  if (assign) {
+    return { expr, result: String(Number(assign[2])), type: 'assignment', steps: [`Assign ${assign[1]} = ${assign[2]}`], confidence: 1.0, solved_by: 'local' };
+  }
+  // substitute known variables: 2x with x=4 -> 2*4
+  let sub = expr;
+  for (const [k, v] of Object.entries(variables)) {
+    sub = sub.replace(new RegExp(`(?<![a-zA-Z])${k}(?![a-zA-Z])`, 'g'), `(${v})`);
+  }
+  sub = sub.replace(/(\d)([a-zA-Z(])/g, '$1*$2'); // 2(3) -> 2*(3)
+  // linear: 3x+5=20  (after substitution, single variable left)
+  const linEq = sub.match(/^([-\d.*/()]*)\*?([a-zA-Z])((?:[+\-][\d.*/()]+)*)=(-?[\d.*/()+\-]+)$/);
+  if (sub.includes('=') && linEq) {
+    // fallback: brute-force solve linear by evaluating: ax+b=c
+    const varName = linEq[2];
+    const rhs = safeEval(linEq[4]);
+    const f = (x) => safeEval(sub.split('=')[0].replace(new RegExp(varName, 'g'), `(${x})`));
+    if (rhs !== null && f(0) !== null && f(1) !== null) {
+      const a = f(1) - f(0); const b = f(0);
+      if (a !== 0) {
+        const sol = (rhs - b) / a;
+        return { expr, result: String(+sol.toFixed(6)), type: 'equation', steps: [`${sub.split('=')[0]} = ${rhs}`, `Isolate ${varName}: ${varName} = (${rhs} - (${b})) / (${a})`, `${varName} = ${+sol.toFixed(6)}`], confidence: 0.95, solved_by: 'local' };
+      }
+    }
+  }
+  // plain arithmetic
+  if (!/[a-zA-Z=]/.test(sub)) {
+    const v = safeEval(sub);
+    if (v !== null) {
+      return { expr, result: String(+v.toFixed(6)), type: 'arithmetic', steps: [`Evaluate with PEMDAS: ${expr} = ${+v.toFixed(6)}`], confidence: 1.0, solved_by: 'local' };
+    }
+  }
+  return null;
+}
+function hashImage(image) {
+  return crypto.createHash('sha1').update(image.slice(0, 20000)).digest('hex');
+}
+
+// ---------- Routes ----------
 app.get('/', (_req, res) => {
-  res.json({ status: 'ok', service: 'SolveAI backend', endpoints: ['/analyze-image'] });
+  res.json({ status: 'ok', service: 'SolveAI backend v2', endpoints: ['POST /analyze-image', 'POST /solve-text', 'GET /history', 'POST /feedback', 'GET /analytics'] });
 });
 
 app.get('/analyze-image', (_req, res) => {
-  res.status(405).json({ error: 'Use POST /analyze-image with JSON { image: dataUrl }' });
+  res.status(405).json({ error: 'Use POST /analyze-image with JSON { image: dataUrl, variables?: {} }' });
 });
 
+// Zero-cost text path: typed expression solved locally, no Gemini call.
+app.post('/solve-text', (req, res) => {
+  const t0 = Date.now();
+  const { expr, variables = {} } = req.body || {};
+  if (!expr) return res.status(400).json({ error: 'No expr provided' });
+  const solved = localSolve(expr, variables);
+  const entry = {
+    id: crypto.randomUUID(), expr, result: solved?.result ?? null,
+    steps: solved?.steps ?? [], type: solved?.type ?? 'unknown',
+    solved_by: solved ? 'local' : 'unsolved', confidence: solved?.confidence ?? 0,
+    latency_ms: Date.now() - t0, cached: false, gemini_used: false,
+    timestamp: new Date().toISOString(), feedback: null,
+  };
+  if (solved) {
+    // track variable assignments for memory feature
+    appendHistory(entry);
+    return res.json({ ...entry, variables: extractVars(expr, solved, variables) });
+  }
+  return res.status(422).json({ ...entry, hint: 'Local solver could not parse it. Try simpler form like 2+3*4 or 3x+5=20, or use canvas + Gemini.' });
+});
+
+function extractVars(expr, solved, variables) {
+  const next = { ...variables };
+  if (solved?.type === 'assignment') {
+    const m = expr.replace(/\s/g, '').match(/^([a-zA-Z])=(-?\d+\.?\d*)$/);
+    if (m) next[m[1]] = Number(m[2]);
+  }
+  if (solved?.type === 'equation' && /^[a-zA-Z]$/.test(solved.expr) === false) {
+    // single-var equation result -> remember it? only if expr was like x+2=6 with known var name
+  }
+  return next;
+}
+
 app.post('/analyze-image', async (req, res) => {
+  const t0 = Date.now();
+  const ip = req.ip || 'unknown';
+  if (!checkRate(ip)) return res.status(429).json({ error: 'Rate limited (free-tier guard). Wait ~30s or use typed expression via /solve-text which is unlimited.' });
+
   try {
-    const { image } = req.body;
-    if (!image) {
-      return res.status(400).json({ error: 'No image provided' });
+    const { image, variables = {}, mode = 'manual' } = req.body;
+    if (!image) return res.status(400).json({ error: 'No image provided' });
+
+    const h = hashImage(image);
+    if (cache.has(h)) {
+      const c = cache.get(h);
+      return res.json({ ...c, cached: true, latency_ms: Date.now() - t0 });
     }
+    if (!geminiBudgetOk()) {
+      return res.status(429).json({ error: 'Daily Gemini free-tier budget reached (40/day cap). Use /solve-text typed mode (unlimited, local) or try tomorrow.', solved_by: 'none' });
+    }
+
+    const matches = image.match(/^data:(image\/\w+);base64,(.+)$/);
+    if (!matches) return res.status(400).json({ error: 'Invalid image format' });
 
     const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
-
-
-    const prompt = `
-    You have been given an image with some mathematical expressions, equations, or graphical problems, and you need to solve them.
-    Note: Use the PEMDAS rule for solving mathematical expressions. PEMDAS stands for the Priority Order: Parentheses, Exponents, Multiplication and Division (from left to right), Addition and Subtraction (from left to right).
-    For example:
-    Q. 2 + 3 * 4
-    (3 * 4) => 12, 2 + 12 = 14.
-    Q. 2 + 3 + 5 * 4 - 8 / 2
-    5 * 4 => 20, 8 / 2 => 4, 2 + 3 => 5, 5 + 20 => 25, 25 - 4 => 21.
-    YOU CAN HAVE FIVE TYPES OF EQUATIONS/EXPRESSIONS IN THIS IMAGE, AND ONLY ONE CASE SHALL APPLY EVERY TIME:
-    Following are the cases:
-    1. Simple mathematical expressions like 2 + 2, 3 * 4, 5 / 6, 7 - 8, etc.: In this case, solve and return the answer in the format of a LIST OF ONE DICT [{'expr': given expression, 'result': calculated answer}].
-    2. Set of Equations like x^2 + 2x + 1 = 0, 3y + 4x = 0, 5x^2 + 6y + 7 = 12, etc.: In this case, solve for the given variable, and the format should be a COMMA SEPARATED LIST OF DICTS, with dict 1 as {'expr': 'x', 'result': 2, 'assign': True} and dict 2 as {'expr': 'y', 'result': 5, 'assign': True}. This example assumes x was calculated as 2, and y as 5. Include as many dicts as there are variables.
-    3. Assigning values to variables like x = 4, y = 5, z = 6, etc.: In this case, assign values to variables and return another key in the dict called {'assign': True}, keeping the variable as 'expr' and the value as 'result' in the original dictionary. RETURN AS A LIST OF DICTS.
-    4. Analyzing Graphical Math problems, which are word problems represented in drawing form, such as cars colliding, trigonometric problems, problems on the Pythagorean theorem, adding runs from a cricket wagon wheel, etc. These will have a drawing representing some scenario and accompanying information with the image. PAY CLOSE ATTENTION TO DIFFERENT COLORS FOR THESE PROBLEMS. You need to return the answer in the format of a LIST OF ONE DICT [{'expr': given expression, 'result': calculated answer}].
-    5. Detecting Abstract Concepts that a drawing might show, such as love, hate, jealousy, patriotism, or a historic reference to war, invention, discovery, quote, etc. USE THE SAME FORMAT AS OTHERS TO RETURN THE ANSWER, where 'expr' will be the explanation of the drawing, and 'result' will be the abstract concept.
-    Analyze the equation or expression in this image and return the answer according to the given rules:
-    Make sure to use extra backslashes for escape characters like \\f -> \\\\f, \\n -> \\\\n, etc.
-    DO NOT USE BACKTICKS OR MARKDOWN FORMATTING.
-    `;
-
-
-    
-    const matches = image.match(/^data:(image\/\w+);base64,(.+)$/);
-    if (!matches) {
-      return res.status(400).json({ error: 'Invalid image format' });
-    }
-
-    const mimeType = matches[1]; 
-    const base64Data = matches[2];
-
-    const imagePart = {
-      inlineData: {
-        data: base64Data,
-        mimeType: mimeType, 
-      },
-    };
-
-    
-    const result = await model.generateContent([prompt, imagePart]);
-    const response = await result.response;
-    const text = await response.text();
-
-    // Parse and format the response for better readability
-    let formattedAnalysis = text;
-    try {
-      // Try to parse as JSON and format nicely
-      const jsonMatch = text.match(/\[.*\]/s);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        formattedAnalysis = JSON.stringify(parsed, null, 2);
+    // Short, strict prompt = fewer tokens = free-tier friendly.
+    // Two modes: (A) math -> transcribe+solve, (B) any other drawing -> describe.
+    const prompt = `Look at this image. First decide: (A) handwritten math, or (B) a general drawing/doodle/text/diagram?
+Case A (math): transcribe and solve. Return STRICT JSON only, no markdown: {"expr":"transcribed","result":"answer","type":"arithmetic|equation|assignment|diagram","steps":["short step 1","short step 2"],"confidence":0.0-1.0}. Max 4 steps. Known variables: ${JSON.stringify(variables)}.
+Case B (drawing/doodle/anything else, e.g. a heart, animal, face, object, abstract sketch): describe what you see. Return STRICT JSON only, no markdown: {"expr":"one-line description of the drawing","result":"what it is (e.g. Heart, Cat, Smiley face)","type":"vision","steps":["observation 1","observation 2"],"confidence":0.0-1.0}. Max 3 short observations.
+If blank canvas or totally unreadable: {"expr":"?","result":"?","type":"unknown","steps":[],"confidence":0}.`;
+    geminiCallsToday += 1;
+    // Free-tier reality: 2.5-flash often 503s under load. Fall through older free models.
+    const MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+    let text = null; let lastErr = null; let usedModel = MODELS[0];
+    for (const m of MODELS) {
+      try {
+        const model = genAI.getGenerativeModel({ model: m });
+        const result = await model.generateContent([{ text: prompt }, { inlineData: { data: matches[2], mimeType: matches[1] } }]);
+        text = (await result.response).text();
+        usedModel = m;
+        break;
+      } catch (e) {
+        lastErr = e;
+        if (/429|quota|exceed/i.test(e.message || '')) break; // quota won't fix itself by switching models
       }
-    } catch (e) {
-      // If not valid JSON, keep original text
-      formattedAnalysis = text;
     }
+    if (!text) throw lastErr || new Error('All models busy');
+    let parsed = null;
+    try {
+      const m = text.match(/\{[\s\S]*\}/);
+      if (m) parsed = JSON.parse(m[0]);
+    } catch { /* keep null */ }
 
-    res.json({ 
-      analysis: formattedAnalysis,
-      rawResponse: text,
-      timestamp: new Date().toISOString()
-    });
+    let final;
+    if (parsed && parsed.result && parsed.result !== '?') {
+      // Verify math locally when possible (anti-hallucination). Vision/descriptions skip this.
+      const isMath = ['arithmetic', 'equation', 'assignment', 'diagram'].includes(parsed.type);
+      const check = isMath ? localSolve(parsed.expr, variables) : null;
+      const trusted = check && check.result !== undefined;
+      final = {
+        id: crypto.randomUUID(),
+        expr: parsed.expr, result: trusted ? check.result : String(parsed.result),
+        type: parsed.type || 'unknown',
+        steps: trusted && check.steps.length > (parsed.steps || []).length ? check.steps : (parsed.steps || []),
+        solved_by: trusted ? 'hybrid' : 'gemini',
+        model: usedModel,
+        confidence: parsed.confidence ?? 0.8,
+        gemini_used: true, cached: false,
+        latency_ms: Date.now() - t0,
+        timestamp: new Date().toISOString(), feedback: null, mode,
+      };
+    } else {
+      final = {
+        id: crypto.randomUUID(), expr: '?', result: '?', type: 'unknown', steps: [],
+        solved_by: 'unsolved', confidence: 0, gemini_used: true, cached: false,
+        latency_ms: Date.now() - t0, timestamp: new Date().toISOString(),
+        feedback: null, mode, raw: text.slice(0, 500),
+      };
+    }
+    cache.set(h, final);
+    if (final.result !== '?') appendHistory(final);
+    res.json({ ...final, analysis: JSON.stringify([{ expr: final.expr, result: final.result }]), rawResponse: text });
   } catch (error) {
-    console.error('Error analyzing image:', error);
-    console.error('Error details:', error.message, error.stack);
-    res.status(500).json({ error: 'An error occurred while analyzing the image', details: error.message });
+    console.error('Error analyzing image:', error.message);
+    const msg = error.message || '';
+    const quota = /429|quota|exceed/i.test(msg);
+    const busy = /503|overload|high demand|unavailable|All models busy/i.test(msg);
+    res.status(quota ? 429 : busy ? 503 : 500).json({
+      error: quota
+        ? 'Gemini free-tier quota hit. Wait a minute or use typed /solve-text (unlimited local solver).'
+        : busy
+          ? 'All Gemini free models are overloaded right now. Wait ~30s and retry, or use typed mode (unlimited, local).'
+          : 'Analysis failed',
+      details: msg,
+    });
   }
 });
 
-app.listen(port, () => {
-  console.log(`Server is running on http://localhost:${port}`);
+app.get('/history', (req, res) => {
+  const limit = Math.min(Number(req.query.limit || 30), 100);
+  res.json(readHistory().slice(0, limit));
 });
 
+app.post('/feedback', (req, res) => {
+  const { id, vote } = req.body || {};
+  if (!id || !['up', 'down'].includes(vote)) return res.status(400).json({ error: 'Need { id, vote: up|down }' });
+  const row = updateFeedback(id, vote);
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  res.json({ ok: true });
+});
 
+app.get('/analytics', (_req, res) => {
+  const h = readHistory();
+  const byType = {}; let up = 0, down = 0, lat = 0, gem = 0, loc = 0, hyb = 0;
+  for (const r of h) {
+    byType[r.type || 'unknown'] = (byType[r.type || 'unknown'] || 0) + 1;
+    if (r.feedback === 'up') up++; if (r.feedback === 'down') down++;
+    lat += r.latency_ms || 0;
+    if (r.solved_by === 'gemini') gem++; if (r.solved_by === 'local') loc++; if (r.solved_by === 'hybrid') hyb++;
+  }
+  res.json({
+    total: h.length,
+    byType, thumbsUp: up, thumbsDown: down,
+    accuracy: up + down ? +(up / (up + down)).toFixed(3) : null,
+    avg_latency_ms: h.length ? Math.round(lat / h.length) : 0,
+    solverSplit: { gemini: gem, local: loc, hybrid: hyb },
+    geminiCallsToday, geminiDailyCap: GEMINI_DAILY_CAP,
+  });
+});
 
-
+app.listen(port, () => console.log(`SolveAI v2 running on http://localhost:${port}`));

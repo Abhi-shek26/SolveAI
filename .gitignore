@@ -2,6 +2,12 @@
 Backend/node_modules/
 Frontend/node_modules/
 
-# Ignore .env file in Backend
+# Ignore .env files (contain secrets — never commit)
 Backend/.env
+Frontend/.env
+Frontend/.env.local
 
+# Runtime solve history (local-only, regenerates on server start — never commit)
+Backend/data/
+
+Frontend/dist/

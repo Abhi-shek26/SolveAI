@@ -455,6 +455,50 @@ body {
   color: var(--muted);
 }
 
+.text-input {
+  flex: 1;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  min-width: 0;
+}
+.answer-card {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  background: linear-gradient(120deg, rgba(79,241,200,.12), rgba(34,211,238,.10));
+  border: 1px solid rgba(79,241,200,.35);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.answer-expr { font-family: 'JetBrains Mono', monospace; color: var(--muted); }
+.answer-eq { color: var(--muted); }
+.answer-val { font-size: 30px; font-weight: 800; color: var(--accent); }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip.solver { border-color: rgba(79,241,200,.4); }
+.chip.free { background: rgba(79,241,200,.12); color: var(--accent); font-weight: 800; }
+.chip-x { margin-left: 6px; background: none; border: none; color: inherit; cursor: pointer; }
+.steps { background: rgba(255,255,255,.02); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.steps ol { margin: 8px 0 0; padding-left: 20px; line-height: 1.7; }
+.err { color: #f87171; font-weight: 700; }
+.dash { display: grid; gap: 14px; }
+.dash__grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.stat { background: rgba(255,255,255,.03); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: grid; gap: 2px; text-align: center; }
+.stat b { font-size: 22px; }
+.stat span { font-size: 12px; color: var(--muted); }
+.dash__row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.bar { display: grid; grid-template-columns: 90px 1fr 30px; align-items: center; gap: 8px; margin: 6px 0; font-size: 13px; }
+.bar__track { height: 8px; background: rgba(255,255,255,.06); border-radius: 6px; overflow: hidden; }
+.bar__fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-strong)); }
+.bar__fill--alt { background: linear-gradient(90deg, #f472b6, #c4b5fd); }
+.hist { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; max-height: 260px; overflow: auto; }
+.hist li { display: flex; justify-content: space-between; gap: 8px; background: rgba(255,255,255,.02); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.hist code { font-family: 'JetBrains Mono', monospace; }
+@media (max-width: 640px) { .dash__grid { grid-template-columns: 1fr 1fr; } .dash__row { grid-template-columns: 1fr; } }
+
 .list li + li {
   margin-top: 6px;
 }
