@@ -15,6 +15,8 @@ function downscale(canvas, maxW = 640) {
 }
 
 const DrawingCanvas = ({ onSolved }) => {
+  const hosted = window.location.origin === 'https://boisterous-crepe-972e2b.netlify.app';
+  const [simulate, setSimulate] = useState(false);
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
   const liveTimer = useRef(null);
@@ -120,7 +122,7 @@ const DrawingCanvas = ({ onSolved }) => {
     try {
       const res = await fetch(`${BACKEND}/solve-text`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ expr: typed.trim(), variables }),
+        body: JSON.stringify({ expr: typed.trim(), variables, simulate: hosted && simulate }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.hint || data.error);
@@ -184,6 +186,13 @@ const DrawingCanvas = ({ onSolved }) => {
           <p className="label">{import.meta.env.VITE_ENABLE_ROUTER === '1'
             ? 'Solve locally first. Other questions and relevant variables go to InferenceRouter.'
             : 'Type a local expression such as 3x+5=20'}</p>
+          {hosted && (
+            <label style={{display:'block', marginBottom:8}}>
+              <input type="checkbox" checked={simulate} disabled={loading}
+                onChange={(e) => setSimulate(e.target.checked)} /> Try InferenceRouter simulation
+              {simulate && <span style={{display:'block'}}>Only unsolved text and relevant variables go to the gateway. Try /fail for fallback. Responses are simulated.</span>}
+            </label>
+          )}
           <div className="slider-row">
             <input className="text-input" value={typed} onChange={(e) => setTyped(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && runTyped()} placeholder="e.g. 12/4+5*2" />
