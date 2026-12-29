@@ -145,15 +145,27 @@ app.get('/analyze-image', (_req, res) => {
   res.status(405).json({ error: 'Use POST /analyze-image with JSON { image: dataUrl, variables?: {} }' });
 });
 
+// The public demo can only reach our simulation endpoint. Never use the operator key.
+const cloudOrigin = 'https://boisterous-crepe-972e2b.netlify.app';
+const cloudUrl = 'https://inference-router-demo.onrender.com/v1';
+const cloudKey = process.env.SOLVEAI_SIMULATION_KEY?.trim();
+
 // Only called after the deterministic solver declines a typed question.
-async function solveViaGateway(req, res, expr, variables, started) {
-  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+async function solveViaGateway(req, res, expr, variables, started, cloud = false) {
+  if (cloud) {
+    if (req.headers.origin !== cloudOrigin) {
+      return res.status(403).json({error: 'Use the SolveAI Studio website for this demo.'});
+    }
+    if (!cloudKey || !cloudKey.startsWith('ir_')) {
+      return res.status(503).json({error: 'Gateway simulation is not configured.'});
+    }
+  } else if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
       (req.headers.origin && !/^http:\/\/(localhost|127\.0\.0\.1):5173$/.test(req.headers.origin))) {
     return res.status(403).json({error: 'Local demo only.'});
   }
-  if (!checkRate(req.ip)) return res.status(429).json({error: 'Too many requests. Wait a minute.'});
-  const url = process.env.INFERENCE_ROUTER_URL || 'http://127.0.0.1:8100/v1';
-  const key = process.env.INFERENCE_ROUTER_KEY;
+  if (!checkRate(cloud ? 'simulation' : req.ip)) return res.status(429).json({error: 'Too many requests. Wait a minute.'});
+  const url = cloud ? cloudUrl : process.env.INFERENCE_ROUTER_URL || 'http://127.0.0.1:8100/v1';
+  const key = cloud ? cloudKey : process.env.INFERENCE_ROUTER_KEY;
   const known = Object.entries(variables).filter(([name]) =>
     new RegExp('(^|[^a-zA-Z])' + name + '(?![a-zA-Z])').test(expr)
   );
@@ -204,6 +216,9 @@ app.post('/solve-text', (req, res) => {
   }
   // Avoid letting safeEval silently discard unsupported symbols such as %.
   const solved = /^[\dA-Za-z.()+*/^=\s-]+$/.test(expr) ? localSolve(expr, variables) : null;
+  if (!solved && req.body.simulate === true) {
+    return solveViaGateway(req, res, expr, variables, t0, true);
+  }
   if (!solved && process.env.SOLVEAI_DEMO === '1' && process.env.INFERENCE_ROUTER_KEY?.trim()) {
     return solveViaGateway(req, res, expr, variables, t0);
   }
