@@ -145,12 +145,68 @@ app.get('/analyze-image', (_req, res) => {
   res.status(405).json({ error: 'Use POST /analyze-image with JSON { image: dataUrl, variables?: {} }' });
 });
 
-// Zero-cost text path: typed expression solved locally, no Gemini call.
+// Only called after the deterministic solver declines a typed question.
+async function solveViaGateway(req, res, expr, variables, started) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+      (req.headers.origin && !/^http:\/\/(localhost|127\.0\.0\.1):5173$/.test(req.headers.origin))) {
+    return res.status(403).json({error: 'Local demo only.'});
+  }
+  if (!checkRate(req.ip)) return res.status(429).json({error: 'Too many requests. Wait a minute.'});
+  const url = process.env.INFERENCE_ROUTER_URL || 'http://127.0.0.1:8100/v1';
+  const key = process.env.INFERENCE_ROUTER_KEY;
+  const known = Object.entries(variables).filter(([name]) =>
+    new RegExp('(^|[^a-zA-Z])' + name + '(?![a-zA-Z])').test(expr)
+  );
+  const context = known.length ? ' Known variable values: ' + JSON.stringify(Object.fromEntries(known)) : '';
+  res.set('Cache-Control', 'no-store');
+  try {
+    const response = await fetch(url.replace(/\/$/, '') + '/chat/completions', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(95000),
+      headers: {'Content-Type':'application/json', Authorization:'Bearer ' + key},
+      body: JSON.stringify({
+        model:'default-chat', stream:false, max_tokens:1024,
+        messages:[
+          {role:'system', content:'Solve the question step by step in plain text. State the final answer.' + context},
+          {role:'user', content:expr.trim()}
+        ]
+      })
+    });
+    const requestId = response.headers.get('x-request-id');
+    if (!response.ok) {
+      const errors = {401:'Check the SolveAI project key.',402:'Gateway budget or quota unavailable.',
+        429:'Gateway limit reached. Wait before retrying.',503:'No gateway route available.'};
+      return res.status([402,429,503].includes(response.status) ? response.status : 502)
+        .json({error:errors[response.status] || 'Gateway rejected this question.', requestId});
+    }
+    const data = await response.json();
+    const answer = data.choices?.[0]?.message?.content;
+    if (typeof answer !== 'string' || !answer.trim() || data.choices[0].finish_reason === 'length') {
+      return res.status(502).json({error:'The gateway returned an empty or incomplete answer.', requestId});
+    }
+    // Do not copy arbitrary questions or generated text to SolveAI's public history.
+    return res.json({expr, result:answer, steps:[], type:'explanation', solved_by:'router',
+      simulated:data.model === 'simulator', provider:response.headers.get('x-provider'),
+      tokens:data.usage?.total_tokens, requestId, latency_ms:Date.now()-started, cached:false});
+  } catch (error) {
+    const timeout = error.name === 'TimeoutError';
+    return res.status(timeout ? 504 : 502).json({error:timeout ? 'Gateway timed out.' : 'Cannot reach InferenceRouter or read its reply.'});
+  }
+}
+
+// Keep local answers free. The launcher explicitly enables inference fallback.
 app.post('/solve-text', (req, res) => {
   const t0 = Date.now();
   const { expr, variables = {} } = req.body || {};
-  if (!expr) return res.status(400).json({ error: 'No expr provided' });
-  const solved = localSolve(expr, variables);
+  if (typeof expr !== 'string' || !expr.trim() || expr.length > 2000 ||
+      !variables || typeof variables !== 'object' || Array.isArray(variables) ||
+      Object.entries(variables).some(([k,v]) => !/^[a-zA-Z]$/.test(k) || !Number.isFinite(v))) {
+    return res.status(400).json({error:'Enter a valid question (up to 2,000 characters) and numeric variables.'});
+  }
+  // Avoid letting safeEval silently discard unsupported symbols such as %.
+  const solved = /^[\dA-Za-z.()+*/^=\s-]+$/.test(expr) ? localSolve(expr, variables) : null;
+  if (!solved && process.env.SOLVEAI_DEMO === '1' && process.env.INFERENCE_ROUTER_KEY?.trim()) {
+    return solveViaGateway(req, res, expr, variables, t0);
+  }
   const entry = {
     id: crypto.randomUUID(), expr, result: solved?.result ?? null,
     steps: solved?.steps ?? [], type: solved?.type ?? 'unknown',
@@ -181,7 +237,7 @@ function extractVars(expr, solved, variables) {
 app.post('/analyze-image', async (req, res) => {
   const t0 = Date.now();
   const ip = req.ip || 'unknown';
-  if (!checkRate(ip)) return res.status(429).json({ error: 'Rate limited (free-tier guard). Wait ~30s or use typed expression via /solve-text which is unlimited.' });
+  if (!checkRate(ip)) return res.status(429).json({ error: 'Rate limited (free-tier guard). Wait ~30s or try simple local arithmetic.' });
 
   try {
     const { image, variables = {}, mode = 'manual' } = req.body;
@@ -193,7 +249,7 @@ app.post('/analyze-image', async (req, res) => {
       return res.json({ ...c, cached: true, latency_ms: Date.now() - t0 });
     }
     if (!geminiBudgetOk()) {
-      return res.status(429).json({ error: 'Daily Gemini free-tier budget reached (40/day cap). Use /solve-text typed mode (unlimited, local) or try tomorrow.', solved_by: 'none' });
+      return res.status(429).json({ error: 'Daily Gemini free-tier budget reached (40/day cap). Use /solve-text simple local arithmetic or try tomorrow.', solved_by: 'none' });
     }
 
     const matches = image.match(/^data:(image\/\w+);base64,(.+)$/);
@@ -265,9 +321,9 @@ If blank canvas or totally unreadable: {"expr":"?","result":"?","type":"unknown"
     const busy = /503|overload|high demand|unavailable|All models busy/i.test(msg);
     res.status(quota ? 429 : busy ? 503 : 500).json({
       error: quota
-        ? 'Gemini free-tier quota hit. Wait a minute or use typed /solve-text (unlimited local solver).'
+        ? 'Gemini free-tier quota hit. Wait a minute or try simple local arithmetic.'
         : busy
-          ? 'All Gemini free models are overloaded right now. Wait ~30s and retry, or use typed mode (unlimited, local).'
+          ? 'All Gemini free models are overloaded right now. Wait ~30s and retry, or use simple local arithmetic.'
           : 'Analysis failed',
       details: msg,
     });
@@ -306,4 +362,4 @@ app.get('/analytics', (_req, res) => {
   });
 });
 
-app.listen(port, () => console.log(`SolveAI v2 running on http://localhost:${port}`));
+app.listen(port, process.env.SOLVEAI_DEMO === '1' ? '127.0.0.1' : undefined, () => console.log(`SolveAI v2 running on http://localhost:${port}`));

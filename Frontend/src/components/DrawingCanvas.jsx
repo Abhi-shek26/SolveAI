@@ -116,7 +116,7 @@ const DrawingCanvas = ({ onSolved }) => {
 
   const runTyped = async () => {
     if (!typed.trim() || loading) return;
-    setLoading(true); setStatus('Solving locally (free)…');
+    setLoading(true); setStatus('Solving...');
     try {
       const res = await fetch(`${BACKEND}/solve-text`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -124,14 +124,14 @@ const DrawingCanvas = ({ onSolved }) => {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.hint || data.error);
-      setResult(data); setStatus('Solved locally — 0 Gemini cost');
+      setResult(data); setStatus(data.solved_by === 'router' ? (data.simulated ? 'Gateway simulation' : 'Gateway answer') : 'Solved locally');
       if (data.variables) setVariables(data.variables);
       const m = typed.replace(/\s/g, '').match(/^([a-zA-Z])=(-?\d+\.?\d*)$/);
       if (m) setVariables((v) => ({ ...v, [m[1]]: Number(m[2]) }));
       onSolved?.();
     } catch (err) {
       setResult({ expr: typed, result: '?', type: 'error', steps: [], error: err.message });
-      setStatus('Local solver needs simpler form');
+      setStatus('Could not solve');
     } finally { setLoading(false); }
   };
 
@@ -181,7 +181,9 @@ const DrawingCanvas = ({ onSolved }) => {
           </button>
         </div>
         <div className="toolbar__group">
-          <p className="label">Type it instead — unlimited, zero API cost (try 2+3*4 or 3x+5=20 or x=4)</p>
+          <p className="label">{import.meta.env.VITE_ENABLE_ROUTER === '1'
+            ? 'Solve locally first. Other questions and relevant variables go to InferenceRouter.'
+            : 'Type a local expression such as 3x+5=20'}</p>
           <div className="slider-row">
             <input className="text-input" value={typed} onChange={(e) => setTyped(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && runTyped()} placeholder="e.g. 12/4+5*2" />
@@ -223,19 +225,26 @@ const DrawingCanvas = ({ onSolved }) => {
         </div>
         <div className="analysis__body">
           {!result ? <p className="muted">Draw + Run, or type above. Live mode auto-solves after you pause.</p> : result.error ? (
-            <div><p className="err">⚠ {result.error}</p><p className="muted">Free-tier tip: typed mode never hits quota.</p></div>
+            <p className="err" role="alert">{result.error}</p>
           ) : (
             <div className="response-container">
-              <div className="answer-card">
+              {result.solved_by === 'router' ? (
+                <div className="answer-card" style={{display:'block', overflowWrap:'anywhere'}} aria-live="polite">
+                  <strong>{result.simulated ? 'Simulation only - no model answer' : 'InferenceRouter answer'}</strong>
+                  <p style={{whiteSpace:'pre-wrap'}}>{result.result}</p>
+                  <small>Request ID {result.requestId}</small>
+                </div>
+              ) : <div className="answer-card">
                 <span className="answer-expr">{result.expr}</span>
                 <span className="answer-eq">=</span>
                 <span className="answer-val">{result.result}</span>
-              </div>
+              </div>}
               <div className="chips">
-                <span className="chip solver">{result.cached ? '⚡ cache' : `🔧 ${result.solved_by}`}</span>
+                <span className="chip solver">{result.solved_by === 'router' ? 'InferenceRouter / ' + result.provider : result.cached ? 'cache' : result.solved_by}</span>
+                {result.tokens != null && <span className="chip">{result.tokens} tokens</span>}
                 {result.confidence != null && <span className="chip">confidence {Math.round(result.confidence * 100)}%</span>}
                 {result.latency_ms != null && <span className="chip">{result.latency_ms}ms</span>}
-                {result.gemini_used === false && <span className="chip free">FREE · no API</span>}
+                {result.solved_by === 'local' && <span className="chip free">FREE - no API</span>}
               </div>
               {result.steps?.length > 0 && (
                 <details open className="steps"><summary>{result.type === 'vision' ? `What I see (${result.steps.length})` : `Steps (${result.steps.length})`}</summary>
