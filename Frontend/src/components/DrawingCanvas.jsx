@@ -17,6 +17,8 @@ function downscale(canvas, maxW = 640) {
 const DrawingCanvas = ({ onSolved }) => {
   const hosted = window.location.origin === 'https://boisterous-crepe-972e2b.netlify.app';
   const [simulate, setSimulate] = useState(false);
+  const privateTrial = hosted && window.location.hash === '#private-trial';
+  const [trialCode, setTrialCode] = useState('');
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
   const liveTimer = useRef(null);
@@ -118,11 +120,14 @@ const DrawingCanvas = ({ onSolved }) => {
 
   const runTyped = async () => {
     if (!typed.trim() || loading) return;
+    if (privateTrial && !window.confirm('Send this question and relevant variables to Qubrid GPT-OSS? This consumes the single test attempt and may use prepaid credits.')) return;
     setLoading(true); setStatus('Solving...');
+    setTrialCode('');
     try {
       const res = await fetch(`${BACKEND}/solve-text`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ expr: typed.trim(), variables, simulate: hosted && simulate }),
+        method: 'POST', redirect: 'error',
+        headers: { 'Content-Type': 'application/json', ...(privateTrial ? {'X-SolveAI-Trial': trialCode} : {}) },
+        body: JSON.stringify({ expr: typed.trim(), variables, simulate: hosted && !privateTrial && simulate, privateTrial }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.hint || data.error);
@@ -186,7 +191,12 @@ const DrawingCanvas = ({ onSolved }) => {
           <p className="label">{import.meta.env.VITE_ENABLE_ROUTER === '1'
             ? 'Solve locally first. Other questions and relevant variables go to InferenceRouter.'
             : 'Type a local expression such as 3x+5=20'}</p>
-          {hosted && (
+          {privateTrial && <label style={{display:'block', marginBottom:8}}>
+            Private GPT-OSS test · one attempt · up to 512 output tokens
+            <input type="password" autoComplete="off" className="text-input" placeholder="One-time SolveAI code" value={trialCode}
+              onChange={e => setTrialCode(e.target.value)} disabled={loading} />
+          </label>}
+          {hosted && !privateTrial && (
             <label style={{display:'block', marginBottom:8}}>
               <input type="checkbox" checked={simulate} disabled={loading}
                 onChange={(e) => setSimulate(e.target.checked)} /> Try InferenceRouter simulation
