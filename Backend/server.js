@@ -145,13 +145,19 @@ app.get('/analyze-image', (_req, res) => {
   res.status(405).json({ error: 'Use POST /analyze-image with JSON { image: dataUrl, variables?: {} }' });
 });
 
-// The public demo can only reach our simulation endpoint. Never use the operator key.
+// Public simulation stays separate from the single private SolveAI request.
+function authorizedTrial(req) {
+  const secret = process.env.SOLVEAI_TRIAL_CODE || '';
+  const code = req.get('X-SolveAI-Trial') || '';
+  return /^[a-f0-9]{64}$/.test(secret) && /^[a-f0-9]{64}$/.test(code) &&
+    crypto.timingSafeEqual(Buffer.from(code), Buffer.from(secret));
+}
 const cloudOrigin = 'https://boisterous-crepe-972e2b.netlify.app';
 const cloudUrl = 'https://inference-router-demo.onrender.com/v1';
 const cloudKey = process.env.SOLVEAI_SIMULATION_KEY?.trim();
 
 // Only called after the deterministic solver declines a typed question.
-async function solveViaGateway(req, res, expr, variables, started, cloud = false) {
+async function solveViaGateway(req, res, expr, variables, started, cloud = false, trial = false) {
   if (cloud) {
     if (req.headers.origin !== cloudOrigin) {
       return res.status(403).json({error: 'Use the SolveAI Studio website for this demo.'});
@@ -163,20 +169,26 @@ async function solveViaGateway(req, res, expr, variables, started, cloud = false
       (req.headers.origin && !/^http:\/\/(localhost|127\.0\.0\.1):5173$/.test(req.headers.origin))) {
     return res.status(403).json({error: 'Local demo only.'});
   }
-  if (!checkRate(cloud ? 'simulation' : req.ip)) return res.status(429).json({error: 'Too many requests. Wait a minute.'});
-  const url = cloud ? cloudUrl : process.env.INFERENCE_ROUTER_URL || 'http://127.0.0.1:8100/v1';
+  if (trial && (!cloud || !authorizedTrial(req))) {
+    return res.status(403).json({error: 'Private test unavailable or invalid access code.'});
+  }
+  if (!checkRate(trial ? 'private-trial' : cloud ? 'simulation' : req.ip)) return res.status(429).json({error: 'Too many requests. Wait a minute.'});
+  const url = trial ? cloudUrl + '/qubrid/gpt-oss' : cloud ? cloudUrl : process.env.INFERENCE_ROUTER_URL || 'http://127.0.0.1:8100/v1';
   const key = cloud ? cloudKey : process.env.INFERENCE_ROUTER_KEY;
   const known = Object.entries(variables).filter(([name]) =>
     new RegExp('(^|[^a-zA-Z])' + name + '(?![a-zA-Z])').test(expr)
   );
   const context = known.length ? ' Known variable values: ' + JSON.stringify(Object.fromEntries(known)) : '';
+  if (trial && Buffer.byteLength(expr + context) > 900) {
+    return res.status(400).json({error: 'Shorten the question and variables to 900 bytes.'});
+  }
   res.set('Cache-Control', 'no-store');
   try {
     const response = await fetch(url.replace(/\/$/, '') + '/chat/completions', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(95000),
       headers: {'Content-Type':'application/json', Authorization:'Bearer ' + key},
       body: JSON.stringify({
-        model:'default-chat', stream:false, max_tokens:1024,
+        model:'default-chat', stream:false, max_tokens:trial ? 512 : 1024,
         messages:[
           {role:'system', content:'Solve the question step by step in plain text. State the final answer.' + context},
           {role:'user', content:expr.trim()}
@@ -185,6 +197,9 @@ async function solveViaGateway(req, res, expr, variables, started, cloud = false
     });
     const requestId = response.headers.get('x-request-id');
     if (!response.ok) {
+      if (trial && [403,429].includes(response.status)) {
+        return res.status(response.status).json({error: 'Private test disabled, limited or already used.', requestId});
+      }
       const errors = {401:'Check the SolveAI project key.',402:'Gateway budget or quota unavailable.',
         429:'Gateway limit reached. Wait before retrying.',503:'No gateway route available.'};
       return res.status([402,429,503].includes(response.status) ? response.status : 502)
@@ -216,6 +231,10 @@ app.post('/solve-text', (req, res) => {
   }
   // Avoid letting safeEval silently discard unsupported symbols such as %.
   const solved = /^[\dA-Za-z.()+*/^=\s-]+$/.test(expr) ? localSolve(expr, variables) : null;
+  if (req.body.privateTrial === true) {
+    if (req.body.simulate || solved) return res.status(400).json({error: 'Use a non-arithmetic question in private mode only.'});
+    return solveViaGateway(req, res, expr, variables, t0, true, true);
+  }
   if (!solved && req.body.simulate === true) {
     return solveViaGateway(req, res, expr, variables, t0, true);
   }
